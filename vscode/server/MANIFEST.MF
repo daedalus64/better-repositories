@@ -1,0 +1,17 @@
+Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-Name: Better Repositories for Java
+Bundle-SymbolicName: com.x2whisp.repositories;singleton:=true
+Bundle-Version: 1.0.2
+Bundle-Vendor: Michael Feldmeier
+Bundle-License: Apache-2.0
+Bundle-Copyright: Copyright 2026 Michael Feldmeier
+Bundle-RequiredExecutionEnvironment: JavaSE-25
+Require-Bundle: org.eclipse.core.runtime,org.eclipse.core.resources,
+ org.eclipse.jdt.core,org.eclipse.jdt.core.manipulation,
+ org.eclipse.jdt.ls.core,org.eclipse.ltk.core.refactoring,
+ org.eclipse.text,org.eclipse.lsp4j
+Import-Package: javax.tools,javax.annotation.processing,javax.lang.model,
+ javax.lang.model.element,javax.lang.model.type,javax.lang.model.util,
+ com.sun.source.tree,com.sun.source.util
+

@@ -1,0 +1,37 @@
+{
+  "name": "better-repositories",
+  "displayName": "Better Repositories for Java",
+  "description": "Rename Spring Data repositories and generated finders with Java refactorings, complete calls and jump to their entity properties.",
+  "version": "1.0.2",
+  "author": "Michael Feldmeier",
+  "publisher": "x2whisp",
+  "license": "Apache-2.0",
+  "engines": { "vscode": "^1.100.0" },
+  "categories": ["Programming Languages"],
+  "extensionDependencies": ["redhat.java"],
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
+  "activationEvents": ["onLanguage:java"],
+  "main": "./extension.js",
+  "files": ["extension.js", "LICENSE", "NOTICE", "target/better-repositories-jdt.jar"],
+  "contributes": {
+    "javaExtensions": ["./target/better-repositories-jdt.jar"],
+    "commands": [
+      {
+        "command": "betterRepositories.showMethods",
+        "title": "Show Generated Methods",
+        "category": "Better Repositories",
+        "enablement": "editorLangId == java"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository",
+    "test": "npm run build && node test/language-server.mjs"
+  },
+  "devDependencies": { "@vscode/vsce": "4.1.1" }
+}

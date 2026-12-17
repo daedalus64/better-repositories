@@ -1,0 +1,1582 @@
+package com.x2whisp.generator.crudgen;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
+import java.net.URI;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.UUID;
+
+import javax.lang.model.element.Modifier;
+
+import com.palantir.javapoet.AnnotationSpec;
+import com.palantir.javapoet.ArrayTypeName;
+import com.palantir.javapoet.ClassName;
+import com.palantir.javapoet.JavaFile;
+import com.palantir.javapoet.MethodSpec;
+import com.palantir.javapoet.ParameterizedTypeName;
+import com.palantir.javapoet.TypeName;
+import com.palantir.javapoet.TypeSpec;
+import com.palantir.javapoet.TypeVariableName;
+import com.palantir.javapoet.WildcardTypeName;
+import com.x2whisp.generator.ClassRegistry;
+import com.x2whisp.generator.GeneratorModule;
+import com.x2whisp.generator.TypeResolver;
+
+public class RepositoryGenerator implements GeneratorModule<Class<?>> {
+
+    private static final ClassName JPA_REPO =
+            ClassName.get(
+                    "org.springframework.data.jpa.repository",
+                    "JpaRepository"
+            );
+    private static final ClassName NO_REPO_BEAN =
+            ClassName.get(
+                    "org.springframework.data.repository",
+                    "NoRepositoryBean"
+            );
+    private static final ClassName QUERY =
+            ClassName.get(
+                    "org.springframework.data.jpa.repository",
+                    "Query"
+            );
+    private static final ClassName PAGEABLE =
+            ClassName.get(
+                    "org.springframework.data.domain",
+                    "Pageable"
+            );
+    private static final ClassName PAGE =
+            ClassName.get(
+                    "org.springframework.data.domain",
+                    "Page"
+            );
+    private static final ClassName OPTIONAL = ClassName.get(Optional.class);
+    private static final ClassName LIST = ClassName.get(List.class);
+
+    private static final String ENTITY_ANN =
+            "jakarta.persistence.Entity";
+    private static final String JAVAX_ENTITY_ANN =
+            "javax.persistence.Entity";
+    private static final String MAPPED_SUPERCLASS_ANN =
+            "jakarta.persistence.MappedSuperclass";
+    private static final String JAVAX_MAPPED_SUPERCLASS_ANN =
+            "javax.persistence.MappedSuperclass";
+
+    private static final String[] TIME_RANGE_SUFFIXES =
+            {"Before", "After"};
+    private static final String[] NUMBER_RANGE_SUFFIXES =
+            {
+                    "GreaterThan",
+                    "LessThan",
+                    "GreaterThanEqual",
+                    "LessThanEqual"
+            };
+    private static final String[] STRING_RANGE_SUFFIXES =
+            {
+                    "Containing",
+                    "StartingWith",
+                    "EndingWith"
+            };
+
+    private static final List<String> CRUD_METHOD_NAMES = List.of(
+            "findById",
+            "existsById",
+            "deleteById",
+            "getById",
+            "getReferenceById",
+            "save",
+            "saveAll",
+            "saveAllAndFlush",
+            "saveAndFlush",
+            "flush",
+            "delete",
+            "deleteAll",
+            "deleteAllById",
+            "deleteAllInBatch",
+            "deleteAllByIdInBatch",
+            "deleteInBatch",
+            "count",
+            "exists",
+            "findAll",
+            "findOne",
+            "getOne"
+    );
+
+    private enum Cardinality {
+        AT_MOST_ONE,
+        MANY
+    }
+
+    /**
+     * The unit used by {@code OlderThan} / {@code YoungerThan} default methods.
+     * Only {@link #MILLIS} and {@link #DAYS} are ever produced. Millisecond
+     * precision is not meaningful for {@link LocalDate}, so date-only fields
+     * use {@link #DAYS} to keep the API honest and the generated code
+     * compilable ({@code LocalDate} has no {@code minusMillis}).
+     */
+    private enum TimeUnitMode {
+        MILLIS,
+        DAYS
+    }
+
+    // ------------------------------------------------------------------
+    // GeneratorModule contract
+    // ------------------------------------------------------------------
+
+    /**
+     * Fully qualified class names the generated repository for {@code input}
+     * needs to compile against.
+     *
+     * <p>The only generated class a repository depends on is its parent
+     * repository: the emitted interface is
+     * {@code ChildRepository extends ParentRepository<Child>}, so
+     * {@code ParentRepository} must already be compiled and loadable when the
+     * child's Java file is compiled by {@link ClassRegistry#put(JavaFile)}.
+     *
+     * <p>If the parent repository is already loadable (for example because a
+     * previous run in the same JVM compiled it, or because it exists on the
+     * project classpath), no ordering constraint is emitted. Otherwise the
+     * parent repository's FQCN is returned so
+     * {@link com.x2whisp.generator.Generator#getExecutionOrder(List)} schedules
+     * the parent input before the child input.
+     *
+     * <p>All other references in the generated interface — the entity class
+     * itself, its {@code @Id} type, entity-typed field targets, and
+     * {@code @Embeddable} classes — are pre-existing runtime classes that are
+     * loadable via {@link Class#forName}, so they impose no ordering
+     * constraint.
+     */
+    @Override
+    public List<String> requires(Class<?> input) {
+        Class<?> parent = repositoryBase(input);
+        if (parent == null) {
+            return List.of();
+        }
+        String parentFqcn = repositoryFqcn(parent);
+        return isLoadable(parentFqcn) ? List.of() : List.of(parentFqcn);
+    }
+
+    /**
+     * Fully qualified class names this module emits when generating the
+     * repository for {@code input}. Empty if {@code input} is not a JPA type
+     * we generate a repository for (neither {@code @Entity} nor
+     * {@code @MappedSuperclass}), matching the early return in
+     * {@link #generate(Class, ClassRegistry)}.
+     */
+    @Override
+    public List<String> produces(Class<?> input) {
+        return isJpaType(input) ? List.of(repositoryFqcn(input)) : List.of();
+    }
+
+    // ------------------------------------------------------------------
+    // Main entry point
+    // ------------------------------------------------------------------
+    @Override
+    public void generate(Class<?> input, ClassRegistry registry) {
+        if (!isJpaType(input)) {
+            return;
+        }
+
+        boolean queryable = isEntity(input) && findIdField(input) != null;
+        TypeResolver resolver = new TypeResolver(input);
+        TypeSpec.Builder iface =
+                TypeSpec
+                        .interfaceBuilder(repositoryName(input))
+                        .addModifiers(Modifier.PUBLIC);
+
+        TypeName entityType;
+        if (queryable) {
+            entityType = ClassName.get(input);
+        } else {
+            TypeVariableName tv =
+                    TypeVariableName.get(
+                            "T",
+                            ClassName.get(input)
+                    );
+            entityType = tv;
+            iface
+                    .addTypeVariable(tv)
+                    .addAnnotation(
+                            AnnotationSpec
+                                    .builder(NO_REPO_BEAN)
+                                    .build()
+                    );
+        }
+
+        addSuperinterface(iface, input, entityType, resolver);
+
+        List<MethodSpec> methods = new ArrayList<>();
+        addIfPresent(methods, generateTimeMethods(resolver, entityType));
+        addIfPresent(methods, generateNumberMethods(resolver, entityType));
+        addIfPresent(methods, generateStringMethods(resolver, entityType));
+        addIfPresent(methods, generateCollectionMethods(resolver, entityType));
+        addIfPresent(methods, generateEntityReferenceMethods(resolver, entityType));
+        addIfPresent(methods, generateEmbeddedMethods(resolver, entityType));
+        addIfPresent(methods, generateSimpleMethods(resolver, entityType));
+        addIfPresent(methods, generateUniqueConstraintMethods(resolver, entityType));
+        iface.addMethods(methods);
+
+        JavaFile file =
+                JavaFile
+                        .builder(input.getPackageName(), iface.build())
+                        .build();
+        registry.put(file);
+    }
+
+    private void addSuperinterface(TypeSpec.Builder iface, Class<?> input, TypeName entityType,
+                                   TypeResolver resolver) {
+        Class<?> parent = repositoryBase(input);
+        if (parent == null) {
+            iface.addSuperinterface(
+                    ParameterizedTypeName.get(
+                            JPA_REPO,
+                            entityType,
+                            idTypeName(resolver)
+                    )
+            );
+            return;
+        }
+        ClassName parentRepo =
+                ClassName.get(
+                        parent.getPackageName(),
+                        repositoryName(parent)
+                );
+        iface.addSuperinterface(
+                ParameterizedTypeName.get(
+                        parentRepo,
+                        entityType
+                )
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Atomic generators (time / number / string)
+    // ------------------------------------------------------------------
+    private List<MethodSpec> generateTimeMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root())) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            Class<?> raw = TypeResolver.rawOf(fieldType);
+            if (!isTimeType(raw)) {
+                continue;
+            }
+
+            TypeName fieldTypeName = typeNameOf(fieldType);
+            boolean unique = isUnique(resolver.root(), f);
+            String cap = capitalize(f.getName());
+            String paramName = f.getName();
+
+            for (String suffix : TIME_RANGE_SUFFIXES) {
+                addIfPresent(
+                        out,
+                        finder(
+                                entityType,
+                                Cardinality.MANY,
+                                "findBy" + cap + suffix,
+                                fieldTypeName,
+                                paramName
+                        )
+                );
+            }
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            cardinalityOf(unique),
+                            "findBy" + cap + "EqualTo",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+
+            out.add(
+                    count(
+                            "deleteBy" + cap + "Before",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    count(
+                            "deleteBy" + cap + "After",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "Before",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "After",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+
+            if (isModernTimeType(raw)) {
+                addTimeDefaultMethods(
+                        out,
+                        entityType,
+                        fieldTypeName,
+                        raw,
+                        cap
+                );
+            }
+        }
+        return out;
+    }
+
+    private void addTimeDefaultMethods(List<MethodSpec> out, TypeName entityType,
+                                       TypeName fieldTypeName, Class<?> raw, String cap) {
+        ClassName now = nowProvider(raw);
+        TimeUnitMode mode = timeUnitModeFor(raw);
+        String unitParam =
+                mode == TimeUnitMode.DAYS ? "daysAgo" : "millisAgo";
+
+        out.add(
+                defaultRelativeFinder(
+                        entityType,
+                        "findBy" + cap + "OlderThan",
+                        fieldTypeName,
+                        now,
+                        cap,
+                        "Before",
+                        mode,
+                        unitParam
+                )
+        );
+        out.add(
+                defaultRelativeFinder(
+                        entityType,
+                        "findBy" + cap + "YoungerThan",
+                        fieldTypeName,
+                        now,
+                        cap,
+                        "After",
+                        mode,
+                        unitParam
+                )
+        );
+        out.add(
+                defaultRelativeFinderPaged(
+                        entityType,
+                        "findBy" + cap + "OlderThan",
+                        fieldTypeName,
+                        now,
+                        cap,
+                        "Before",
+                        mode,
+                        unitParam
+                )
+        );
+        out.add(
+                defaultRelativeFinderPaged(
+                        entityType,
+                        "findBy" + cap + "YoungerThan",
+                        fieldTypeName,
+                        now,
+                        cap,
+                        "After",
+                        mode,
+                        unitParam
+                )
+        );
+    }
+
+    private List<MethodSpec> generateNumberMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root())) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            if (!isNumericType(TypeResolver.rawOf(fieldType))) {
+                continue;
+            }
+
+            TypeName fieldTypeName = typeNameOf(fieldType);
+            boolean unique = isUnique(resolver.root(), f);
+            String cap = capitalize(f.getName());
+            String paramName = f.getName();
+
+            for (String op : NUMBER_RANGE_SUFFIXES) {
+                addIfPresent(
+                        out,
+                        finder(
+                                entityType,
+                                Cardinality.MANY,
+                                "findBy" + cap + op,
+                                fieldTypeName,
+                                paramName
+                        )
+                );
+            }
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            cardinalityOf(unique),
+                            "findBy" + cap + "EqualTo",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+
+            out.add(
+                    count(
+                            "deleteBy" + cap + "GreaterThan",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    count(
+                            "deleteBy" + cap + "LessThan",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "GreaterThan",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "LessThan",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+        }
+        return out;
+    }
+
+    private List<MethodSpec> generateStringMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root())) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            if (TypeResolver.rawOf(fieldType) != String.class) {
+                continue;
+            }
+
+            TypeName fieldTypeName = typeNameOf(fieldType);
+            boolean unique = isUnique(resolver.root(), f);
+            String cap = capitalize(f.getName());
+            String paramName = f.getName();
+
+            for (String suffix : STRING_RANGE_SUFFIXES) {
+                addIfPresent(
+                        out,
+                        finder(
+                                entityType,
+                                Cardinality.MANY,
+                                "findBy" + cap + suffix,
+                                fieldTypeName,
+                                paramName
+                        )
+                );
+            }
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            cardinalityOf(unique),
+                            "findBy" + cap + "EqualTo",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+
+            out.add(
+                    count(
+                            "deleteBy" + cap + "Containing",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "Containing",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "EqualTo",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Collections
+    // ------------------------------------------------------------------
+    private List<MethodSpec> generateCollectionMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        String entityName = entityName(resolver.root());
+
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root())) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            if (!Collection.class.isAssignableFrom(TypeResolver.rawOf(fieldType))) {
+                continue;
+            }
+
+            TypeName subParam =
+                    ParameterizedTypeName.get(
+                            ClassName.get(Collection.class),
+                            typeNameOf(collectionElementType(fieldType))
+                    );
+            String cap = capitalize(f.getName());
+            String field = f.getName();
+
+            String memberOf = entityName + " e where :sub MEMBER OF e." + field;
+            String select = "select e from " + memberOf;
+            String delete = "delete from " + memberOf;
+            String existsQuery = "select count(e) > 0 from " + memberOf;
+
+            out.add(
+                    queryFinder(
+                            entityType,
+                            "findBy" + cap + "Contains",
+                            select,
+                            subParam
+                    )
+            );
+            out.add(
+                    queryFinderPaged(
+                            entityType,
+                            "findBy" + cap + "Contains",
+                            select,
+                            subParam
+                    )
+            );
+            out.add(
+                    queryCount(
+                            "deleteBy" + cap + "Contains",
+                            delete,
+                            subParam
+                    )
+            );
+            out.add(
+                    queryExists(
+                            "existsBy" + cap + "Contains",
+                            existsQuery,
+                            subParam
+                    )
+            );
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Entity references
+    // ------------------------------------------------------------------
+    private List<MethodSpec> generateEntityReferenceMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root())) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            Class<?> raw = TypeResolver.rawOf(fieldType);
+            if (!isEntityReference(raw, resolver.root())) {
+                continue;
+            }
+
+            TypeName fieldTypeName = typeNameOf(fieldType);
+            Cardinality card = cardinalityOf(isUnique(resolver.root(), f));
+            String cap = capitalize(f.getName());
+            String paramName = f.getName();
+
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            card,
+                            "findBy" + cap,
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap,
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    count(
+                            "deleteBy" + cap,
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+
+            Field nestedId = findIdField(raw);
+            if (nestedId == null) {
+                continue;
+            }
+            TypeName nestedIdTypeName =
+                    typeNameOf(
+                            new TypeResolver(raw)
+                                    .field(nestedId.getName())
+                                    .type()
+                    );
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            card,
+                            "findBy" + cap + "Id",
+                            nestedIdTypeName,
+                            "id"
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "Id",
+                            nestedIdTypeName,
+                            "id"
+                    )
+            );
+            out.add(
+                    count(
+                            "deleteBy" + cap + "Id",
+                            nestedIdTypeName,
+                            "id"
+                    )
+            );
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Embedded
+    // ------------------------------------------------------------------
+    private List<MethodSpec> generateEmbeddedMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root())) {
+                continue;
+            }
+            if (!isEmbedded(f)) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            Class<?> embeddedClass = TypeResolver.rawOf(fieldType);
+            TypeResolver embeddedResolver = new TypeResolver(embeddedClass);
+            String prefix = capitalize(f.getName()) + "_";
+            boolean outerUnique = isUnique(resolver.root(), f);
+
+            for (Field nested : declaredFields(embeddedClass)) {
+                addEmbeddedNested(
+                        out,
+                        entityType,
+                        embeddedResolver,
+                        embeddedClass,
+                        prefix,
+                        outerUnique,
+                        nested
+                );
+            }
+        }
+        return out;
+    }
+
+    private void addEmbeddedNested(List<MethodSpec> out, TypeName entityType,
+                                   TypeResolver embeddedResolver, Class<?> embeddedClass,
+                                   String prefix, boolean outerUnique, Field nested) {
+        Type nestedType = embeddedResolver.field(nested.getName()).type();
+        Class<?> nestedRaw = TypeResolver.rawOf(nestedType);
+        TypeName nestedTypeName = typeNameOf(nestedType);
+        String nestedCap = capitalize(nested.getName());
+        String methodBase = "findBy" + prefix + nestedCap;
+        String paramName = nested.getName();
+        boolean unique = outerUnique && isUnique(embeddedClass, nested);
+        Cardinality equalCard = cardinalityOf(unique);
+
+        if (nestedRaw == String.class) {
+            addEmbeddedRange(
+                    out,
+                    entityType,
+                    methodBase,
+                    nestedTypeName,
+                    paramName,
+                    STRING_RANGE_SUFFIXES,
+                    equalCard
+            );
+            out.add(
+                    exists(
+                            "existsBy" + prefix + nestedCap + "Containing",
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+        } else if (isNumericType(nestedRaw)) {
+            addEmbeddedRange(
+                    out,
+                    entityType,
+                    methodBase,
+                    nestedTypeName,
+                    paramName,
+                    NUMBER_RANGE_SUFFIXES,
+                    equalCard
+            );
+            out.add(
+                    exists(
+                            "existsBy" + prefix + nestedCap + "GreaterThan",
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + prefix + nestedCap + "LessThan",
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+        } else if (isTimeType(nestedRaw)) {
+            addEmbeddedRange(
+                    out,
+                    entityType,
+                    methodBase,
+                    nestedTypeName,
+                    paramName,
+                    TIME_RANGE_SUFFIXES,
+                    equalCard
+            );
+            out.add(
+                    exists(
+                            "existsBy" + prefix + nestedCap + "Before",
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + prefix + nestedCap + "After",
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+        } else if (isEntityReference(nestedRaw, embeddedClass)) {
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            equalCard,
+                            methodBase,
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+            Field nestedId = findIdField(nestedRaw);
+            if (nestedId != null) {
+                TypeName nestedIdTypeName =
+                        typeNameOf(
+                                new TypeResolver(nestedRaw)
+                                        .field(nestedId.getName())
+                                        .type()
+                        );
+                addIfPresent(
+                        out,
+                        finder(
+                                entityType,
+                                equalCard,
+                                methodBase + "Id",
+                                nestedIdTypeName,
+                                "id"
+                        )
+                );
+            }
+        } else {
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            equalCard,
+                            methodBase,
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + prefix + nestedCap,
+                            nestedTypeName,
+                            paramName
+                    )
+            );
+        }
+    }
+
+    private void addEmbeddedRange(List<MethodSpec> out, TypeName entityType, String methodBase,
+                                  TypeName paramType, String paramName,
+                                  String[] rangeSuffixes, Cardinality equalCard) {
+        for (String suffix : rangeSuffixes) {
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            Cardinality.MANY,
+                            methodBase + suffix,
+                            paramType,
+                            paramName
+                    )
+            );
+        }
+        addIfPresent(
+                out,
+                finder(
+                        entityType,
+                        equalCard,
+                        methodBase + "EqualTo",
+                        paramType,
+                        paramName
+                )
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Simple identity
+    // ------------------------------------------------------------------
+    private List<MethodSpec> generateSimpleMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root())) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            if (!isSimpleIdentityType(TypeResolver.rawOf(fieldType), resolver.root())) {
+                continue;
+            }
+
+            TypeName fieldTypeName = typeNameOf(fieldType);
+            Cardinality card = cardinalityOf(isUnique(resolver.root(), f));
+            String cap = capitalize(f.getName());
+            String paramName = f.getName();
+
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            card,
+                            "findBy" + cap,
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            addIfPresent(
+                    out,
+                    finder(
+                            entityType,
+                            card,
+                            "findBy" + cap + "EqualTo",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap,
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    exists(
+                            "existsBy" + cap + "EqualTo",
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+            out.add(
+                    count(
+                            "deleteBy" + cap,
+                            fieldTypeName,
+                            paramName
+                    )
+            );
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Unique constraints
+    // ------------------------------------------------------------------
+    private List<MethodSpec> generateUniqueConstraintMethods(TypeResolver resolver, TypeName entityType) {
+        List<MethodSpec> out = new ArrayList<>();
+        for (Field f : declaredFields(resolver.root())) {
+            if (skipField(f, resolver.root()) || !isUnique(resolver.root(), f)) {
+                continue;
+            }
+            if (Collection.class.isAssignableFrom(f.getType())) {
+                continue;
+            }
+            Type fieldType = resolver.field(f.getName()).type();
+            Class<?> raw = TypeResolver.rawOf(fieldType);
+            if (!isCategoryGeneratorEmitsFor(raw, resolver.root())) {
+                continue;
+            }
+            String cap = capitalize(f.getName());
+            TypeName fieldTypeName = typeNameOf(fieldType);
+            addIfPresent(
+                    out,
+                    uniqueFinder(
+                            entityType,
+                            "findBy" + cap,
+                            fieldTypeName,
+                            f.getName()
+                    )
+            );
+            addIfPresent(
+                    out,
+                    exists(
+                            "existsBy" + cap,
+                            fieldTypeName,
+                            f.getName()
+                    )
+            );
+        }
+
+        for (String[] cols : compoundUniqueConstraints(resolver.root())) {
+            addIfPresent(out, compoundFinder(resolver, entityType, cols));
+            addIfPresent(out, compoundExists(resolver, cols));
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+    private void addIfPresent(List<MethodSpec> out, MethodSpec spec) {
+        if (spec != null) {
+            out.add(spec);
+        }
+    }
+
+    private void addIfPresent(List<MethodSpec> out, List<MethodSpec> specs) {
+        for (MethodSpec spec : specs) {
+            if (spec != null) {
+                out.add(spec);
+            }
+        }
+    }
+
+    private void addIfPresent(List<MethodSpec> out, MethodSpec[] specs) {
+        addIfPresent(out, Arrays.asList(specs));
+    }
+
+    private Cardinality cardinalityOf(boolean unique) {
+        return unique ? Cardinality.AT_MOST_ONE : Cardinality.MANY;
+    }
+
+    private boolean collidesWithCrud(String name) {
+        return CRUD_METHOD_NAMES.contains(name);
+    }
+
+    private boolean skipField(Field f, Class<?> root) {
+        return isIdField(f) || ("id".equalsIgnoreCase(f.getName()) && findIdField(root) != null);
+    }
+
+    // ------------------------------------------------------------------
+    // Classification helpers
+    // ------------------------------------------------------------------
+    private boolean isCategoryGeneratorEmitsFor(Class<?> raw, Class<?> context) {
+        if (raw == String.class || isNumericType(raw) || isTimeType(raw)) {
+            return true;
+        }
+        if (Collection.class.isAssignableFrom(raw)) {
+            return false;
+        }
+        if (isEntityReference(raw, context)) {
+            return true;
+        }
+        return isSimpleIdentityType(raw, context);
+    }
+
+    private boolean isEntityReference(Class<?> raw, Class<?> context) {
+        if (raw == null || raw == Object.class || raw.isPrimitive() || raw.isArray()) {
+            return false;
+        }
+        if (raw == context || isScalarLike(raw)) {
+            return false;
+        }
+        return isEntity(raw);
+    }
+
+    private boolean isEmbedded(Field f) {
+        return f.isAnnotationPresent(jakarta.persistence.Embedded.class)
+                || f.isAnnotationPresent(jakarta.persistence.EmbeddedId.class);
+    }
+
+    private boolean isSimpleIdentityType(Class<?> raw, Class<?> context) {
+        if (raw == null || raw == Object.class || raw.isPrimitive() || raw.isArray()) {
+            return false;
+        }
+        if (raw == String.class || isNumericType(raw) || isTimeType(raw)) {
+            return false;
+        }
+        if (Collection.class.isAssignableFrom(raw) || isEntity(raw)) {
+            return false;
+        }
+        return isScalarLike(raw);
+    }
+
+    private boolean isScalarLike(Class<?> raw) {
+        return raw == UUID.class
+                || raw == URI.class
+                || raw == Locale.class
+                || raw == java.util.Currency.class
+                || raw == java.util.TimeZone.class
+                || raw.isEnum();
+    }
+
+    // ------------------------------------------------------------------
+    // MethodSpec builders
+    // ------------------------------------------------------------------
+    private MethodSpec[] finder(TypeName entityType, Cardinality card, String name,
+                                TypeName paramType, String paramName) {
+        if (collidesWithCrud(name)) {
+            return new MethodSpec[0];
+        }
+
+        MethodSpec plain =
+                MethodSpec
+                        .methodBuilder(name)
+                        .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                        .addParameter(paramType, paramName)
+                        .returns(returnType(entityType, card))
+                        .build();
+
+        if (card == Cardinality.AT_MOST_ONE) {
+            return new MethodSpec[]{plain};
+        }
+
+        MethodSpec paged =
+                MethodSpec
+                        .methodBuilder(name)
+                        .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                        .addParameter(paramType, paramName)
+                        .addParameter(PAGEABLE, "pageable")
+                        .returns(pageType(entityType))
+                        .build();
+        return new MethodSpec[]{plain, paged};
+    }
+
+    private MethodSpec count(String name, TypeName paramType, String paramName) {
+        if (collidesWithCrud(name)) {
+            return null;
+        }
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                .addParameter(paramType, paramName)
+                .returns(TypeName.LONG)
+                .build();
+    }
+
+    private MethodSpec exists(String name, TypeName paramType, String paramName) {
+        if (collidesWithCrud(name)) {
+            return null;
+        }
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                .addParameter(paramType, paramName)
+                .returns(TypeName.BOOLEAN)
+                .build();
+    }
+
+    private MethodSpec uniqueFinder(TypeName entityType, String name,
+                                    TypeName paramType, String paramName) {
+        if (collidesWithCrud(name)) {
+            return null;
+        }
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                .addParameter(paramType, paramName)
+                .returns(optionalType(entityType))
+                .build();
+    }
+
+    private MethodSpec compoundFinder(TypeResolver resolver, TypeName entityType, String[] cols) {
+        return compoundQuery(
+                resolver,
+                "findBy",
+                cols,
+                optionalType(entityType)
+        );
+    }
+
+    private MethodSpec compoundExists(TypeResolver resolver, String[] cols) {
+        return compoundQuery(
+                resolver,
+                "existsBy",
+                cols,
+                TypeName.BOOLEAN
+        );
+    }
+
+    private MethodSpec compoundQuery(TypeResolver resolver, String prefix, String[] cols,
+                                     TypeName returnType) {
+        String name = compoundName(prefix, cols);
+        if (collidesWithCrud(name)) {
+            return null;
+        }
+        MethodSpec.Builder builder =
+                MethodSpec
+                        .methodBuilder(name)
+                        .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                        .returns(returnType);
+        for (String col : cols) {
+            Field f = findField(resolver.root(), col);
+            if (f == null) {
+                continue;
+            }
+            builder.addParameter(
+                    typeNameOf(resolver.field(f.getName()).type()),
+                    f.getName()
+            );
+        }
+        return builder.build();
+    }
+
+    private MethodSpec defaultRelativeFinder(TypeName entityType, String name, TypeName ft,
+                                             ClassName now, String cap, String delegateSuffix,
+                                             TimeUnitMode mode, String unitParam) {
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.DEFAULT)
+                .addParameter(TypeName.LONG, unitParam)
+                .returns(listType(entityType))
+                .addStatement(
+                        "$T cutoff = $T.now()$L($L)",
+                        ft,
+                        now,
+                        subtractMethod(mode),
+                        unitParam
+                )
+                .addStatement(
+                        "return findBy$L$L(cutoff)",
+                        cap,
+                        delegateSuffix
+                )
+                .build();
+    }
+
+    private MethodSpec defaultRelativeFinderPaged(TypeName entityType, String name, TypeName ft,
+                                                  ClassName now, String cap, String delegateSuffix,
+                                                  TimeUnitMode mode, String unitParam) {
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.DEFAULT)
+                .addParameter(TypeName.LONG, unitParam)
+                .addParameter(PAGEABLE, "pageable")
+                .returns(pageType(entityType))
+                .addStatement(
+                        "$T cutoff = $T.now()$L($L)",
+                        ft,
+                        now,
+                        subtractMethod(mode),
+                        unitParam
+                )
+                .addStatement(
+                        "return findBy$L$L(cutoff, pageable)",
+                        cap,
+                        delegateSuffix
+                )
+                .build();
+    }
+
+    private String subtractMethod(TimeUnitMode mode) {
+        return mode == TimeUnitMode.DAYS ? ".minusDays" : ".minusMillis";
+    }
+
+    private MethodSpec queryFinder(TypeName entityType, String name, String query, TypeName paramType) {
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                .addParameter(paramType, "sub")
+                .returns(listType(entityType))
+                .addAnnotation(queryAnnotation(query))
+                .build();
+    }
+
+    private MethodSpec queryFinderPaged(TypeName entityType, String name, String query, TypeName paramType) {
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                .addParameter(paramType, "sub")
+                .addParameter(PAGEABLE, "pageable")
+                .returns(pageType(entityType))
+                .addAnnotation(queryAnnotation(query))
+                .build();
+    }
+
+    private MethodSpec queryCount(String name, String query, TypeName paramType) {
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                .addParameter(paramType, "sub")
+                .returns(TypeName.LONG)
+                .addAnnotation(queryAnnotation(query))
+                .build();
+    }
+
+    private MethodSpec queryExists(String name, String query, TypeName paramType) {
+        return MethodSpec
+                .methodBuilder(name)
+                .addModifiers(Modifier.PUBLIC, Modifier.ABSTRACT)
+                .addParameter(paramType, "sub")
+                .returns(TypeName.BOOLEAN)
+                .addAnnotation(queryAnnotation(query))
+                .build();
+    }
+
+    private AnnotationSpec queryAnnotation(String query) {
+        return AnnotationSpec
+                .builder(QUERY)
+                .addMember("value", "$S", query)
+                .build();
+    }
+
+    // ------------------------------------------------------------------
+    // Type helpers
+    // ------------------------------------------------------------------
+    private TypeName returnType(TypeName entityType, Cardinality card) {
+        return card == Cardinality.AT_MOST_ONE
+                ? optionalType(entityType)
+                : listType(entityType);
+    }
+
+    private TypeName optionalType(TypeName entityType) {
+        return ParameterizedTypeName.get(OPTIONAL, entityType);
+    }
+
+    private TypeName listType(TypeName entityType) {
+        return ParameterizedTypeName.get(LIST, entityType);
+    }
+
+    private TypeName pageType(TypeName entityType) {
+        return ParameterizedTypeName.get(PAGE, entityType);
+    }
+
+    private TypeName typeNameOf(Type type) {
+        if (type instanceof Class<?> c) {
+            return ClassName.get(c);
+        }
+        if (type instanceof ParameterizedType pt) {
+            if (!(pt.getRawType() instanceof Class<?> rawClass)) {
+                return ClassName.OBJECT;
+            }
+            Type[] args = pt.getActualTypeArguments();
+            TypeName[] argNames = new TypeName[args.length];
+            for (int i = 0; i < args.length; i++) {
+                argNames[i] = typeNameOf(args[i]);
+            }
+            return ParameterizedTypeName.get(
+                    ClassName.get(rawClass),
+                    argNames
+            );
+        }
+        if (type instanceof TypeVariable<?> tv) {
+            return TypeVariableName.get(tv.getName());
+        }
+        if (type instanceof GenericArrayType gat) {
+            return ArrayTypeName.of(
+                    typeNameOf(gat.getGenericComponentType())
+            );
+        }
+        if (type instanceof WildcardType wt) {
+            Type[] lower = wt.getLowerBounds();
+            if (lower.length > 0) {
+                return WildcardTypeName.supertypeOf(
+                        typeNameOf(lower[0])
+                );
+            }
+            Type[] upper = wt.getUpperBounds();
+            if (upper.length == 0 || upper[0] == Object.class) {
+                return WildcardTypeName.subtypeOf(Object.class);
+            }
+            return WildcardTypeName.subtypeOf(
+                    typeNameOf(upper[0])
+            );
+        }
+        return ClassName.OBJECT;
+    }
+
+    private Type collectionElementType(Type fieldType) {
+        if (fieldType instanceof ParameterizedType pt) {
+            Type[] args = pt.getActualTypeArguments();
+            if (args.length > 0) {
+                return args[0];
+            }
+        }
+        if (fieldType instanceof Class<?> c && Collection.class.isAssignableFrom(c)) {
+            Type sup = c.getGenericSuperclass();
+            while (sup != null) {
+                if (sup instanceof ParameterizedType pt
+                        && Collection.class.isAssignableFrom((Class<?>) pt.getRawType())) {
+                    Type[] args = pt.getActualTypeArguments();
+                    if (args.length > 0) {
+                        return args[0];
+                    }
+                }
+                sup = TypeResolver.rawOf(sup).getGenericSuperclass();
+            }
+        }
+        return Object.class;
+    }
+
+    private String entityName(Class<?> type) {
+        jakarta.persistence.Entity je = type.getAnnotation(jakarta.persistence.Entity.class);
+        return (je != null && !je.name().isEmpty()) ? je.name() : type.getSimpleName();
+    }
+
+    // ------------------------------------------------------------------
+    // Reflection helpers
+    // ------------------------------------------------------------------
+    private List<Field> declaredFields(Class<?> type) {
+        List<Field> out = new ArrayList<>();
+        for (Field f : type.getDeclaredFields()) {
+            if (isIgnorable(f)) {
+                continue;
+            }
+            out.add(f);
+        }
+        return out;
+    }
+
+    private List<Field> allFields(Class<?> type) {
+        List<Field> out = new ArrayList<>();
+        Class<?> c = type;
+        while (c != null && c != Object.class) {
+            out.addAll(declaredFields(c));
+            c = c.getSuperclass();
+        }
+        return out;
+    }
+
+    private boolean isIgnorable(Field f) {
+        return java.lang.reflect.Modifier.isStatic(f.getModifiers())
+                || f.isSynthetic()
+                || f.isAnnotationPresent(jakarta.persistence.Transient.class);
+    }
+
+    private Field findIdField(Class<?> type) {
+        for (Field f : allFields(type)) {
+            if (isIdField(f)) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private boolean isIdField(Field f) {
+        return f.isAnnotationPresent(jakarta.persistence.Id.class);
+    }
+
+    private TypeName idTypeName(TypeResolver resolver) {
+        Field id = findIdField(resolver.root());
+        return id == null
+                ? ClassName.OBJECT
+                : typeNameOf(resolver.field(id.getName()).type());
+    }
+
+    private boolean isUnique(Class<?> type, Field f) {
+        jakarta.persistence.Column jc = f.getAnnotation(jakarta.persistence.Column.class);
+        return (jc != null && jc.unique()) || isUniqueViaTable(type, f.getName());
+    }
+
+    private boolean isUniqueViaTable(Class<?> type, String columnName) {
+        for (String[] cols : compoundUniqueConstraints(type)) {
+            if (cols.length == 1 && cols[0].equals(columnName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<String[]> compoundUniqueConstraints(Class<?> type) {
+        List<String[]> out = new ArrayList<>();
+        jakarta.persistence.Table jt = type.getAnnotation(jakarta.persistence.Table.class);
+        if (jt == null) {
+            return out;
+        }
+        for (jakarta.persistence.UniqueConstraint uc : jt.uniqueConstraints()) {
+            out.add(uc.columnNames());
+        }
+        return out;
+    }
+
+    private Field findField(Class<?> type, String columnName) {
+        for (Field f : allFields(type)) {
+            if (f.getName().equals(columnName)) {
+                return f;
+            }
+            jakarta.persistence.Column jc = f.getAnnotation(jakarta.persistence.Column.class);
+            if (jc != null && jc.name().equals(columnName)) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private Class<?> repositoryBase(Class<?> type) {
+        Class<?> topMappedSuper = null;
+        Class<?> c = type.getSuperclass();
+        while (c != null && c != Object.class) {
+            if (isEntity(c)) {
+                return null;
+            }
+            if (isMappedSuperclass(c)) {
+                topMappedSuper = c;
+            }
+            c = c.getSuperclass();
+        }
+        return topMappedSuper;
+    }
+
+    private boolean isEntity(Class<?> type) {
+        return hasAnnotation(type, ENTITY_ANN)
+                || hasAnnotation(type, JAVAX_ENTITY_ANN);
+    }
+
+    private boolean isMappedSuperclass(Class<?> type) {
+        return hasAnnotation(type, MAPPED_SUPERCLASS_ANN)
+                || hasAnnotation(type, JAVAX_MAPPED_SUPERCLASS_ANN);
+    }
+
+    private boolean isJpaType(Class<?> type) {
+        return isEntity(type) || isMappedSuperclass(type);
+    }
+
+    private String repositoryFqcn(Class<?> type) {
+        return type.getPackageName() + "." + repositoryName(type);
+    }
+
+    private boolean isLoadable(String className) {
+        try {
+            Class.forName(className);
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
+
+    private boolean hasAnnotation(Class<?> type, String fqcn) {
+        return Arrays.stream(type.getAnnotations())
+                .anyMatch(a -> a.annotationType().getName().equals(fqcn));
+    }
+
+    private String repositoryName(Class<?> type) {
+        String simple = type.getSimpleName();
+        if (simple.startsWith("Abstract") && simple.length() > "Abstract".length()) {
+            simple = simple.substring("Abstract".length());
+        }
+        return simple + "Repository";
+    }
+
+    private String compoundName(String prefix, String[] cols) {
+        return prefix + String.join(
+                "And",
+                Arrays.stream(cols).map(this::capitalize).toArray(String[]::new)
+        );
+    }
+
+    private String capitalize(String s) {
+        if (s == null || s.isEmpty()) {
+            return s;
+        }
+        return Character.toUpperCase(s.charAt(0)) + s.substring(1);
+    }
+
+    private boolean isTimeType(Class<?> t) {
+        return isModernTimeType(t)
+                || t == java.util.Date.class
+                || t == java.sql.Timestamp.class
+                || t == java.sql.Date.class;
+    }
+
+    private boolean isModernTimeType(Class<?> t) {
+        return t == Instant.class
+                || t == LocalDateTime.class
+                || t == LocalDate.class
+                || t == OffsetDateTime.class
+                || t == ZonedDateTime.class;
+    }
+
+    private ClassName nowProvider(Class<?> t) {
+        if (t == Instant.class) {
+            return ClassName.get(Instant.class);
+        }
+        if (t == LocalDateTime.class) {
+            return ClassName.get(LocalDateTime.class);
+        }
+        if (t == LocalDate.class) {
+            return ClassName.get(LocalDate.class);
+        }
+        if (t == OffsetDateTime.class) {
+            return ClassName.get(OffsetDateTime.class);
+        }
+        if (t == ZonedDateTime.class) {
+            return ClassName.get(ZonedDateTime.class);
+        }
+        throw new IllegalArgumentException(
+                "nowProvider called for non-modern time type: " + t.getName()
+        );
+    }
+
+    private TimeUnitMode timeUnitModeFor(Class<?> t) {
+        return t == LocalDate.class ? TimeUnitMode.DAYS : TimeUnitMode.MILLIS;
+    }
+
+    private boolean isNumericType(Class<?> t) {
+        return t == int.class || t == Integer.class
+                || t == long.class || t == Long.class
+                || t == short.class || t == Short.class
+                || t == byte.class || t == Byte.class
+                || t == float.class || t == Float.class
+                || t == double.class || t == Double.class
+                || t == java.math.BigDecimal.class
+                || t == java.math.BigInteger.class;
+    }
+}
